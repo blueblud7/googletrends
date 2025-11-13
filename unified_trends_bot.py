@@ -9,7 +9,7 @@ import requests
 import xml.etree.ElementTree as ET
 from datetime import datetime
 import pytz
-from googleapiclient.discovery import build
+
 from dotenv import load_dotenv
 from typing import Optional, List, Dict, Any
 from dataclasses import dataclass
@@ -30,33 +30,35 @@ logger = logging.getLogger(__name__)
 load_dotenv('.env.local')
 
 # 디버그 모드 설정
-DEBUG_MODE = True
+DEBUG_MODE = False
 
 def debug_print(message):
     """디버그 메시지 출력"""
     if DEBUG_MODE:
         logger.info(message)
 
-# API 키 설정
+# API 키 설정 (환경변수에서 로드)
 TELEGRAM_BOT_TOKEN = os.getenv('TELEGRAM_BOT_TOKEN')
 TELEGRAM_CHAT_ID = os.getenv('TELEGRAM_CHAT_ID')
-YOUTUBE_CHANNEL_ID = os.getenv('YOUTUBE_CHANNEL_ID')  # 유튜브 전용 채널 ID
-YOUTUBE_API_KEY = os.getenv('YOUTUBE_API_KEY')
+YOUTUBE_CHANNEL_ID = os.getenv('YOUTUBE_CHANNEL_ID')
 
-# 환경 변수 디버그 출력
-debug_print("환경 변수 로드 상태:")
+# YouTube API 키들 (환경변수에서 로드, 콤마로 구분)
+api_keys_str = os.getenv('YOUTUBE_API_KEYS', '')
+YOUTUBE_API_KEYS = [key.strip() for key in api_keys_str.split(',') if key.strip()]
+
+# API 키 상태 확인
+debug_print("API 키 설정 상태:")
 debug_print(f"TELEGRAM_BOT_TOKEN: {'설정됨' if TELEGRAM_BOT_TOKEN else '설정되지 않음'}")
 debug_print(f"TELEGRAM_CHAT_ID: {'설정됨' if TELEGRAM_CHAT_ID else '설정되지 않음'}")
 debug_print(f"YOUTUBE_CHANNEL_ID: {'설정됨' if YOUTUBE_CHANNEL_ID else '설정되지 않음'}")
-debug_print(f"YOUTUBE_API_KEY: {'설정됨' if YOUTUBE_API_KEY else '설정되지 않음'}")
+debug_print(f"YOUTUBE_API_KEYS: {len(YOUTUBE_API_KEYS)}개 키 설정됨")
 
-if not all([TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID, YOUTUBE_API_KEY, YOUTUBE_CHANNEL_ID]):
+if not all([TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID, YOUTUBE_CHANNEL_ID]):
     missing_vars = []
     if not TELEGRAM_BOT_TOKEN: missing_vars.append('TELEGRAM_BOT_TOKEN')
     if not TELEGRAM_CHAT_ID: missing_vars.append('TELEGRAM_CHAT_ID')
-    if not YOUTUBE_API_KEY: missing_vars.append('YOUTUBE_API_KEY')
     if not YOUTUBE_CHANNEL_ID: missing_vars.append('YOUTUBE_CHANNEL_ID')
-    raise ValueError(f"다음 환경 변수가 설정되지 않았습니다: {', '.join(missing_vars)}. .env.local 파일을 확인해주세요.")
+    raise ValueError(f"필수 설정이 누락되었습니다: {', '.join(missing_vars)}")
 
 def get_korea_time():
     """한국 시간을 반환하는 함수"""
@@ -72,17 +74,13 @@ def is_update_time() -> bool:
     hour = current_time.hour
     
     # 밤 1시부터 6시 사이에는 업데이트하지 않음
-    # if 1 <= hour < 6:
-    #     logger.info(f"현재 시간 {hour}시는 업데이트 시간이 아닙니다. (업데이트 시간: 6시 ~ 1시)")
-    #     return False
+    if 1 <= hour < 6:
+        logger.info(f"현재 시간 {hour}시는 업데이트 시간이 아닙니다. (업데이트 시간: 6시 ~ 1시)")
+        return False
     return True
 
 def is_daily_update_time() -> bool:
     """현재 시간이 일일 전체 업데이트 시간(6시)인지 확인"""
-    # 테스트 모드에서는 6시로 가정하지 않음
-    if DEBUG_MODE:
-        return False
-        
     current_time = get_korea_time()
     return current_time.hour == 6 and current_time.minute < 5  # 6시 0분~5분 사이에만 실행
 
@@ -105,6 +103,10 @@ class UnifiedTrendsBot:
         self.is_first_run = self._load_first_run_state()
         self.sent_items = set()  # 전송된 항목을 추적하는 세트
         self._load_sent_items()  # 초기화시 항목 로드
+        
+        # YouTube API 키 로테이션 관리
+        self.current_api_key_index = 0
+        self.api_keys = YOUTUBE_API_KEYS.copy()
 
     def _get_data_file_path(self, source: str, country: str) -> Path:
         """데이터 파일 경로 반환"""
@@ -161,6 +163,33 @@ class UnifiedTrendsBot:
             logger.info(f"전송된 항목 {len(self.sent_items)}개를 저장했습니다.")
         except Exception as e:
             logger.error(f"전송된 항목 저장 실패: {str(e)}")
+
+    def get_current_youtube_api_key(self) -> str:
+        """현재 사용할 YouTube API 키 반환"""
+        if not self.api_keys:
+            return None
+        return self.api_keys[self.current_api_key_index]
+
+    def rotate_youtube_api_key(self) -> bool:
+        """다음 YouTube API 키로 전환"""
+        if not self.api_keys:
+            return False
+            
+        self.current_api_key_index = (self.current_api_key_index + 1) % len(self.api_keys)
+        new_key = self.get_current_youtube_api_key()
+        logger.info(f"YouTube API 키 전환: 인덱스 {self.current_api_key_index} (키: ...{new_key[-8:] if new_key else 'None'})")
+        return True
+
+    def is_quota_exceeded_error(self, response_data: dict) -> bool:
+        """YouTube API 할당량 초과 에러인지 확인"""
+        if 'error' in response_data:
+            error = response_data['error']
+            if 'errors' in error:
+                for err in error['errors']:
+                    reason = err.get('reason', '')
+                    if reason in ['quotaExceeded', 'dailyLimitExceeded', 'rateLimitExceeded']:
+                        return True
+        return False
 
     def _reset_sent_items(self):
         """전송된 항목 초기화 (매일 6시에 호출)"""
@@ -340,23 +369,17 @@ class UnifiedTrendsBot:
         
         return message
 
-    def init_youtube(self):
-        """YouTube API 클라이언트 초기화"""
-        if not self.youtube:
-            self.youtube = build('youtube', 'v3', developerKey=YOUTUBE_API_KEY)
+
 
     async def send_telegram_message(self, message: str, is_youtube: bool = False) -> bool:
         """텔레그램으로 메시지를 전송하는 함수"""
         try:
-            # 기본 채널로 전송
-            success = await self._send_to_channel(TELEGRAM_CHAT_ID, message)
-            
-            # 유튜브 트렌드인 경우 추가 채널로도 전송
+            # 유튜브 트렌드인 경우 유튜브 전용 채널로만 전송
             if is_youtube:
-                youtube_success = await self._send_to_channel(YOUTUBE_CHANNEL_ID, message)
-                return success and youtube_success
+                return await self._send_to_channel(YOUTUBE_CHANNEL_ID, message)
             
-            return success
+            # 구글 트렌드는 메인 채널로만 전송
+            return await self._send_to_channel(TELEGRAM_CHAT_ID, message)
             
         except Exception as e:
             logger.error(f"텔레그램 메시지 전송 중 치명적 에러 발생: {str(e)}")
@@ -447,55 +470,113 @@ class UnifiedTrendsBot:
             return []
 
     async def get_youtube_trends(self, region_code: str = "KR") -> Optional[List[TrendItem]]:
-        """유튜브 트렌드를 가져오는 함수"""
-        logger.info(f"유튜브 트렌드 수집 시작... (국가: {region_code})")
+        """YouTube 트렌드를 가져오는 함수 (멀티키 로테이션 지원)"""
+        if not self.api_keys:
+            logger.warning("YouTube API 키가 설정되지 않았습니다. YouTube 트렌드를 건너뜁니다.")
+            return None
+            
+        logger.info(f"YouTube 트렌드 수집 시작... (국가: {region_code})")
         
-        try:
-            self.init_youtube()
-            
-            for attempt in range(self.retry_count):
-                try:
-                    request = self.youtube.videos().list(
-                        part="snippet,statistics",
-                        chart="mostPopular",
-                        regionCode=region_code,
-                        maxResults=10
-                    )
-                    response = request.execute()
-                    
-                    trends_data = []
-                    for idx, item in enumerate(response['items'], 1):
-                        title = item['snippet']['title']
-                        channel = item['snippet']['channelTitle']
-                        views = int(item['statistics']['viewCount'])
-                        video_id = item['id']
-                        video_url = f"https://youtu.be/{video_id}"
-                        
-                        # 조회수 포맷팅
-                        views_str = self.format_views(views)
-                        
-                        trend_item = TrendItem(
-                            title=title,
-                            rank=idx,
-                            source="youtube",
-                            description=f"👤 {channel} | 👁 {views_str}회",
-                            url=video_url
-                        )
-                        trends_data.append(trend_item)
-                    
-                    logger.info(f"유튜브 트렌드 수집 완료 (국가: {region_code})")
-                    return trends_data
-                    
-                except Exception as e:
-                    logger.error(f"유튜브 트렌드 수집 중 에러 발생 (시도 {attempt + 1}/{self.retry_count}): {str(e)}")
-                    if attempt < self.retry_count - 1:
-                        await asyncio.sleep(self.retry_delay)
-            
-            return None
+        # 모든 API 키 시도
+        for key_attempt in range(len(self.api_keys)):
+            current_key = self.get_current_youtube_api_key()
+            if not current_key:
+                logger.error("사용 가능한 YouTube API 키가 없습니다.")
+                return None
                 
+            logger.info(f"API 키 {self.current_api_key_index + 1}/{len(self.api_keys)} 사용 중 (...{current_key[-8:]})")
+            
+            try:
+                url = "https://www.googleapis.com/youtube/v3/videos"
+                params = {
+                    'part': 'snippet,statistics',
+                    'chart': 'mostPopular',
+                    'regionCode': region_code,
+                    'videoCategoryId': '0',
+                    'maxResults': 10,
+                    'key': current_key
+                }
+                
+                async with aiohttp.ClientSession() as session:
+                    for attempt in range(self.retry_count):
+                        try:
+                            async with session.get(url, params=params) as response:
+                                if response.status == 200:
+                                    data = await response.json()
+                                    
+                                    # 할당량 초과 확인
+                                    if self.is_quota_exceeded_error(data):
+                                        logger.warning(f"API 키 {self.current_api_key_index + 1} 할당량 초과. 다음 키로 전환...")
+                                        self.rotate_youtube_api_key()
+                                        break  # 다음 키로 시도
+                                    
+                                    return self._parse_youtube_trends_data(data, region_code)
+                                elif response.status == 403:
+                                    # 403 에러 시 응답 내용 확인
+                                    error_data = await response.json()
+                                    if self.is_quota_exceeded_error(error_data):
+                                        logger.warning(f"API 키 {self.current_api_key_index + 1} 할당량 초과 (403). 다음 키로 전환...")
+                                        self.rotate_youtube_api_key()
+                                        break  # 다음 키로 시도
+                                    else:
+                                        logger.error(f"YouTube 트렌드 요청 실패 (403): {error_data}")
+                                        if attempt < self.retry_count - 1:
+                                            await asyncio.sleep(self.retry_delay)
+                                else:
+                                    logger.error(f"YouTube 트렌드 요청 실패 (시도 {attempt + 1}/{self.retry_count}): {response.status}")
+                                    if attempt < self.retry_count - 1:
+                                        await asyncio.sleep(self.retry_delay)
+                                        
+                        except Exception as e:
+                            logger.error(f"YouTube 트렌드 수집 중 에러 발생 (시도 {attempt + 1}/{self.retry_count}): {str(e)}")
+                            if attempt < self.retry_count - 1:
+                                await asyncio.sleep(self.retry_delay)
+                
+            except Exception as e:
+                logger.error(f"YouTube 트렌드 수집 중 치명적 에러 발생 ({region_code}): {str(e)}")
+                # 다음 키로 시도
+                self.rotate_youtube_api_key()
+                continue
+        
+        logger.error("모든 YouTube API 키를 시도했지만 실패했습니다.")
+        return None
+
+    def _parse_youtube_trends_data(self, data: dict, region_code: str) -> List[TrendItem]:
+        """YouTube 트렌드 데이터 파싱"""
+        try:
+            trends_data = []
+            items = data.get('items', [])
+            
+            for idx, item in enumerate(items[:10], 1):
+                snippet = item.get('snippet', {})
+                statistics = item.get('statistics', {})
+                
+                title = snippet.get('title', '제목 없음')
+                channel_title = snippet.get('channelTitle', '채널 없음')
+                video_id = item.get('id', '')
+                view_count = statistics.get('viewCount', '0')
+                
+                # 조회수 포맷팅
+                formatted_views = self.format_views(int(view_count) if view_count.isdigit() else 0)
+                
+                # YouTube URL 생성
+                youtube_url = f"https://youtu.be/{video_id}" if video_id else ""
+                
+                trend_item = TrendItem(
+                    title=title,
+                    rank=idx,
+                    source="youtube",
+                    description=f"👤 {channel_title} | 👁️ {formatted_views}회",
+                    url=youtube_url
+                )
+                trends_data.append(trend_item)
+            
+            logger.info(f"YouTube 트렌드 수집 완료 (국가: {region_code}, {len(trends_data)}개)")
+            return trends_data
+            
         except Exception as e:
-            logger.error(f"유튜브 트렌드 수집 중 치명적 에러 발생 ({region_code}): {str(e)}")
-            return None
+            logger.error(f"YouTube 트렌드 파싱 중 에러: {str(e)}")
+            return []
 
     @staticmethod
     def format_views(views: int) -> str:
@@ -694,10 +775,10 @@ def run_scheduler():
     next_time = get_next_scheduled_time()
     logger.info(f"다음 실행 예정 시간: {next_time.strftime('%Y-%m-%d %H:%M')}")
     
-    # 시작할 때 한 번 실행 (테스트용)
-    logger.info("테스트 실행을 시작합니다...")
-    asyncio.run(scheduled_job(bot))
-    logger.info("테스트 실행이 완료되었습니다.")
+    # 실제 서비스에서는 시작 시 테스트 실행 비활성화
+    # logger.info("테스트 실행을 시작합니다...")
+    # asyncio.run(scheduled_job(bot))
+    # logger.info("테스트 실행이 완료되었습니다.")
     
     # 4시간 간격으로 실행
     schedule.every().day.at("06:00").do(lambda: asyncio.run(scheduled_job(bot)))
